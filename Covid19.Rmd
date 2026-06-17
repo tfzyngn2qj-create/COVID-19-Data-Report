@@ -1,0 +1,347 @@
+---
+title: "Covid-19 Report"
+author: "Mac Murray"
+date: '`r Sys.Date()`'
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+packages <- c("tidyverse", "lubridate", "scales", "broom", "slider", "knitr")
+for (pkg in packages) {
+  if (!requireNamespace(pkg, quietly = TRUE)) {
+    install.packages(pkg, repos = "https://cloud.r-project.org")
+  }
+  library(pkg, character.only = TRUE)
+}
+```
+
+## Introduction
+
+### Overview
+The COVID-19 pandemic affected populations worldwide and created an unusually large amount of public health data. Because the pandemic unfolded over time and affected regions differently, this dataset can be used to compare how case records and death trends varied across states.
+This project uses the Johns Hopkins University Center for Systems Science and Engineering (CSSE) COVID-19 time series data. The analysis imports the raw data directly from GitHub. Then it is cleaned and reshaped into a tidy format. Once the data is ready to use, the analysis creates visualizations of COVID-19 trends, fits a statistical model, and discusses limitations of the dataset and possible sources of bias.
+
+### Research Question
+The goal of this project is to understand how COVID-19 trends differed across selected U.S. states. I am especially interested in whether confirmed cases were related to deaths about two weeks later. This matters because deaths usually lag behind infections, so comparing cases and deaths on the same day may miss part of the pattern.
+The selected states for comparison are Colorado, California, New York, Florida, and Texas. These states were chosen because they include Colorado as the main state of interest and several large states that experienced substantial COVID-19 outbreaks.
+
+### Data Source
+The data comes from the Johns Hopkins University Center for Systems Science and Engineering COVID-19 GitHub repository. The dataset contains cumulative confirmed cases and deaths by date. For the United States files, each row represents a county or local geographic area, and the date columns represent cumulative counts over time. The U.S. files are reported at the county level. Therefore, observations must be grouped into the state level before analysis. Each date column represents cumulative counts up to that date which requires transformation before statistical analysis can be performed.
+
+### Import Data
+The first step is importing the raw COVID-19 datasets directly from the Johns Hopkins GitHub repository. Importing data directly from the source improves reproducibility because anyone running the code can find the same data without manually downloading files.
+The code below loads the required packages and imports both confirmed case and death datasets.
+
+```{r import-data}
+base_url <- "https://raw.githubusercontent.com/CSSEGISandData/COVID-19/master/csse_covid_19_data/csse_covid_19_time_series/"
+
+confirmed_us <- read_csv(paste0(base_url, "time_series_covid19_confirmed_US.csv"))
+deaths_us <- read_csv(paste0(base_url, "time_series_covid19_deaths_US.csv"))
+```
+The datasets were successfully imported and contain county level cumulative COVID-19 counts for every reporting date included in the repository.
+
+## Data Cleaning
+
+### Initial Inspection
+Before cleaning the data, it is important to understand the structure of the raw files. This section checks the number of rows and columns in each file and identifies the first and last date included in the time series. This helps make sure that the confirmed case and death files cover the same time period.
+
+```{r initial-inspection}
+inspection_summary <- tibble(
+  dataset = c("Confirmed cases", "Deaths"),
+  rows = c(nrow(confirmed_us), nrow(deaths_us)),
+  columns = c(ncol(confirmed_us), ncol(deaths_us)),
+  first_date = c(
+    min(mdy(names(confirmed_us)[str_detect(names(confirmed_us), "^\\d{1,2}/\\d{1,2}/\\d{2}$")])),
+    min(mdy(names(deaths_us)[str_detect(names(deaths_us), "^\\d{1,2}/\\d{1,2}/\\d{2}$")]))
+  ),
+  last_date = c(
+    max(mdy(names(confirmed_us)[str_detect(names(confirmed_us), "^\\d{1,2}/\\d{1,2}/\\d{2}$")])),
+    max(mdy(names(deaths_us)[str_detect(names(deaths_us), "^\\d{1,2}/\\d{1,2}/\\d{2}$")]))
+  )
+)
+inspection_summary
+```
+The initial inspection shows that both datasets contain 3,342 county level rows and cover the same date range, from January 22, 2020 through March 9, 2023. The death file has one more column than the confirmed case file because it also includes population. Because the date values are stored as column names, the data is not tidy yet and must be reshaped before plotting or modeling.
+
+### Missing Data 
+Before transforming the data, missing values should be identified. Missing values can affect the analysis if they occur in variables used for plotting, summarizing, or modeling. Instead of printing missing values for every single column, the code below summarizes the total amount of missing values in each raw dataset.
+
+```{r missing-data}
+missing_summary <- tibble(
+  dataset = c("Confirmed cases", "Deaths"),
+  total_missing_values = c(
+    sum(is.na(confirmed_us)),
+    sum(is.na(deaths_us))
+  ),
+  columns_with_missing_values = c(
+    sum(colSums(is.na(confirmed_us)) > 0),
+    sum(colSums(is.na(deaths_us)) > 0)
+  )
+)
+missing_summary
+```
+Both raw datasets contain 16 missing values spread across two columns. Since this project uses state names, dates, confirmed cases, and deaths, and then groups the data to the state level, these missing values are not going to affect the main analysis. Missing geographic fields are less important here because the analysis does not use latitude, longitude, or county level mapping.
+
+### Tidy and Transform Data
+The original data is in a wide format where every date is a separate column. This format is difficult to use for time series plots and models. The code below converts the data into a tidy format where each row represents one state on one date.The code converts date columns into rows, converts date values into true date format, groups county level observations into state-level totals, and joins confirmed cases and deaths into one dataset.Then it calculates daily new cases and daily new deaths from cumulative counts.
+
+```{r tidy-data}
+confirmed_long <- confirmed_us %>%
+  pivot_longer(
+    cols = matches("^\\d{1,2}/\\d{1,2}/\\d{2}$"),
+    names_to = "date",
+    values_to = "confirmed"
+  ) %>%
+  mutate(date = mdy(date)) %>%
+  group_by(Province_State, date) %>%
+  summarize(confirmed = sum(confirmed, na.rm = TRUE), .groups = "drop")
+
+deaths_long <- deaths_us %>%
+  pivot_longer(
+    cols = matches("^\\d{1,2}/\\d{1,2}/\\d{2}$"),
+    names_to = "date",
+    values_to = "deaths"
+  ) %>%
+  mutate(date = mdy(date)) %>%
+  group_by(Province_State, date) %>%
+  summarize(deaths = sum(deaths, na.rm = TRUE), .groups = "drop")
+
+covid_state <- confirmed_long %>%
+  left_join(deaths_long, by = c("Province_State", "date")) %>%
+  group_by(Province_State) %>%
+  arrange(date) %>%
+  mutate(
+    new_cases = confirmed - lag(confirmed),
+    new_deaths = deaths - lag(deaths)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    new_cases = if_else(new_cases < 0, NA_real_, new_cases),
+    new_deaths = if_else(new_deaths < 0, NA_real_, new_deaths)
+  )
+```
+After this transformation, the dataset is more useful analysis. Each row now represents a state and date, with columns for cumulative confirmed cases, cumulative deaths, daily new cases, and daily new deaths.
+
+### Cleaned Data Summary 
+After cleaning, this summary checks the size and time span of the final dataset. It also verifies that the state level transformation worked correctly.
+
+```{r cleaned-data-summary}
+cleaned_summary <- covid_state %>%
+  summarize(
+    observations = n(),
+    states_and_territories = n_distinct(Province_State),
+    first_date = min(date),
+    last_date = max(date),
+    max_cumulative_cases = max(confirmed, na.rm = TRUE),
+    max_cumulative_deaths = max(deaths, na.rm = TRUE)
+  )
+
+cleaned_summary
+```
+The cleaned dataset contains 66,294 state day observations across 58 states and territories. The date range is January 22, 2020 through March 9, 2023. This confirms that the count level data were successfully grouped to the state level and are ready for visualization and modeling.
+
+## Data Analysis
+
+### Cumulative Cases Over Time
+The first visualization compares cumulative confirmed COVID-19 cases across selected states. This plot helps show how total reported case counts grew over time and whether states followed similar or different outbreak patterns.
+
+```{r cumulative-cases}
+selected_states <- c("Colorado", "California", "New York", "Florida", "Texas")
+
+covid_state %>%
+  filter(Province_State %in% selected_states) %>%
+  ggplot(aes(x = date, y = confirmed, color = Province_State)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Cumulative COVID-19 Cases in Selected U.S. States",
+    x = "Date",
+    y = "Cumulative confirmed cases",
+    color = "State"
+  ) +
+  theme_minimal()
+```
+California and Texas accumulated the largest numbers of confirmed cases among the selected states, while Colorado had a smaller cumulative total. This makes sense because Texas and California have larger populations than Colorado so it not necessarily mean Colorado had less transmission risk in every period. It also reflects differences in population size. The selected states show similar wave like increases, especially during major national surges of Covid, but the magnitude of those increases differed by state.
+
+### Daily New Cases in Colorado
+Daily case counts often fluctuate quite a bit due to reporting delays and weekly cycles. A 7-day moving average is commonly used to smooth these fluctuations.
+
+This visualization examines how COVID-19 activity changed over time within Colorado.
+Cumulative plots are useful for comparing total burden, but they can hide short-term outbreaks because cumulative counts only increase over time. To better understand changes in disease activity, this plot shows Colorado's 7-day moving average of new confirmed cases.
+
+```{r colorado-daily-cases}
+covid_state %>%
+  filter(Province_State == "Colorado") %>%
+  arrange(date) %>%
+  mutate(
+    new_cases_7day = slide_dbl(
+      new_cases,
+      mean,
+      .before = 6,
+      .complete = TRUE,
+      na.rm = TRUE
+    )
+  ) %>%
+  ggplot(aes(x = date, y = new_cases_7day)) +
+  geom_line(linewidth = 1) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Colorado 7-Day Average of New COVID-19 Cases",
+    x = "Date",
+    y = "7-day average new cases"
+  ) +
+  theme_minimal()
+```
+Colorado's daily case pattern shows multiple waves rather than a smooth, constant increase. The 7-day average makes these waves easier to see by reducing day to day reporting variability. This plot shows that COVID-19 activity changed substantially over time, with periods of rapid increase followed by periods of decline.
+
+### Colorado Cases and Deaths Over Time
+This visualization directly supports the modeling question. If deaths tend to occur after infections, then death trends should generally follow case trends with a delay. Because cases and deaths are on very different scales, the plot uses separate panels with free y-axes rather than putting both lines on the same axis.
+
+```{r colorado-cases-deaths}
+covid_state %>%
+  filter(Province_State == "Colorado") %>%
+  arrange(date) %>%
+  mutate(
+    cases_7day = slide_dbl(
+      new_cases,
+      mean,
+      .before = 6,
+      .complete = TRUE,
+      na.rm = TRUE
+    ),
+    deaths_7day = slide_dbl(
+      new_deaths,
+      mean,
+      .before = 6,
+      .complete = TRUE,
+      na.rm = TRUE
+    )
+  ) %>%
+  pivot_longer(
+    c(cases_7day, deaths_7day),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    metric = recode(
+      metric,
+      cases_7day = "7-day average new cases",
+      deaths_7day = "7-day average new deaths"
+    )
+  ) %>%
+  ggplot(aes(x = date, y = value)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~metric, scales = "free_y", ncol = 1) +
+  scale_y_continuous(labels = comma) +
+  labs(
+    title = "Colorado COVID-19 Cases and Deaths Over Time",
+    x = "Date",
+    y = "7-day moving average"
+  ) +
+  theme_minimal()
+```
+The cases and deaths panels show that deaths tended to move in the same general wave pattern as cases, but deaths occurred on a much smaller scale, which makes sense. The timing of death increases generally follows periods of high case counts, which supports the decision to model deaths using cases from 14 days earlier instead of same day cases.
+
+### Do Cases Predict Deaths Two Weeks Later?
+Visualizations help identify trends, but a statistical model shows the relationship between lagged cases and deaths in a quantified way. Since daily deaths are count data, a Poisson regression is a reasonable starting point.
+The model uses:
+- Response variable: daily new deaths.
+- Main predictor: daily new cases from 14 days earlier.
+- Additional predictor: state, to adjust for differences among the selected states.
+
+```{r model-data}
+model_data <- covid_state %>%
+  filter(Province_State %in% selected_states) %>%
+  group_by(Province_State) %>%
+  arrange(date) %>%
+  mutate(cases_lag_14 = lag(new_cases, 14)) %>%
+  ungroup() %>%
+  filter(
+    !is.na(cases_lag_14),
+    !is.na(new_deaths),
+    cases_lag_14 >= 0,
+    new_deaths >= 0
+  )
+```
+
+```{r poisson-model}
+covid_model <- glm(
+  new_deaths ~ cases_lag_14 + Province_State,
+  data = model_data,
+  family = poisson(link = "log")
+)
+
+summary(covid_model)
+```
+
+```{r model-effect-table}
+model_effects <- tibble(
+  interpretation = c(
+    "1 additional case 14 days earlier",
+    "1,000 additional cases 14 days earlier"
+  ),
+  incidence_rate_ratio = c(
+    exp(coef(covid_model)["cases_lag_14"]),
+    exp(1000 * coef(covid_model)["cases_lag_14"])
+  )
+)
+
+model_effects
+```
+The coefficient for `cases_lag_14` is positive, which means that higher case counts 14 days earlier are associated with higher expected deaths later. The exponentiated coefficient is very close to 1 for a one case increase because one additional case is a very small change at the state level. A more meaningful interpretation is the effect of 1,000 additional cases. Based on this model, 1,000 additional confirmed cases 14 days earlier are associated with about a 1.6% increase in the expected daily death count, after adjusting for state.
+
+This answers the second part of the research question. Confirmed cases were positively related to deaths about two weeks later. However, this is an association, not proof that the model fully explains deaths. The model does not include factors such as age, vaccination, variants, hospital capacity, or changes in treatment over time.
+
+### Model Assumption Check: Overdispersion
+
+A key assumption of Poisson regression is that the mean and variance of the count outcome are approximately equal. COVID-19 death counts are likely to vary more than a simple Poisson model expects because outbreaks occur in waves and because reporting practices changed over time. The code below checks for overdispersion by dividing the residual deviance by the residual degrees of freedom.
+
+```{r overdispersion-check}
+overdispersion_ratio <- deviance(covid_model) / df.residual(covid_model)
+
+tibble(
+  residual_deviance = deviance(covid_model),
+  residual_degrees_freedom = df.residual(covid_model),
+  overdispersion_ratio = overdispersion_ratio
+)
+```
+
+The overdispersion ratio is much larger than 1, which means the Poisson model doesn't account for all the variability in the data. This does not erase the positive association between lagged cases and deaths, but it does mean that the Poisson model is too simple and its p-values are likely too optimistic. For this reason, the model should be interpreted as a basic first estimation model rather than a final predictive model.
+
+### Improved Model: Quasi-Poisson Regression
+
+Because the Poisson model shows strong overdispersion, I also fit a quasi-Poisson. This model keeps the same log-linear structure but adjusts the standard errors to account for extra variation in the death counts.
+
+```{r quasi-poisson-model}
+quasi_model <- glm(
+  new_deaths ~ cases_lag_14 + Province_State,
+  data = model_data,
+  family = quasipoisson(link = "log")
+)
+
+summary(quasi_model)
+```
+
+The quasi-Poisson model is a better choice for inference because it accounts for overdispersion, unlike the Poisson model. The main conclusion remains the same though. The lagged confirmed cases are positively associated with later deaths. However, the uncertainty is more realistic than in the original Poisson model. This makes the analysis stronger because it does not just fit a model, but it also checks whether the model assumptions are reasonable.
+
+
+## Conclusion
+
+### Findings
+
+This project examined how COVID-19 trends differed across Colorado, California, New York, Florida, and Texas, and whether confirmed cases were related to deaths about two weeks later. The visualizations showed that the selected states experienced similar broad waves of COVID-19, but the size of those waves differed substantially due to their different. population sizes. California and Texas had the highest cumulative confirmed case counts among the selected states, while Colorado had a smaller total number of cases. Within Colorado, daily new cases rose and fell in distinct waves rather than changing smoothly over time.
+
+The model results supported the idea that confirmed cases were related to deaths about two weeks later. In the Poisson model, higher case counts 14 days earlier were associated with higher expected daily deaths, even after adjusting for state. Interpreted at a more meaningful scale, 1,000 additional confirmed cases 14 days earlier were associated with about a 1.6% increase in expected daily deaths. However, the overdispersion check showed that the Poisson model was too simple for the data, so the quasi-Poisson model provides a more cautious interpretation.
+
+Overall, the answer to the research question is that COVID-19 trends differed across the selected states in magnitude, while still showing similar wave like patterns over time. Confirmed cases were positively associated with deaths about two weeks later, but the relationship should be interpreted as an association rather than a complete causal explanation.
+
+### Biases and Limitations
+
+Several sources of bias may affect this analysis. First, confirmed case counts depend on testing availability and testing behavior. States or time periods with more testing may appear to have more cases simply because more infections were recorded. Second, reporting practices differed across states and changed over time, which can create artificial jumps or drops in daily counts. Third, death reports may be delayed or later fixed in the records, so daily deaths do not always reflect the exact date when deaths occurred.
+
+There are also limitations in the model. The model does not adjust for age distribution, vaccination rates, variants, hospital capacity, public health policies, or improvements in treatment. It also uses a fixed 14-day lag, even though the time between infection, diagnosis, and death can vary. Because of these limitations, the results should be treated as an exploratory analysis of broad trends rather than a complete explanation of COVID-19 outcomes.
